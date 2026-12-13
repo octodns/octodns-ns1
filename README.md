@@ -136,8 +136,9 @@ zones:
 
 Enabling sets the zone's `dnssec` flag through the API. NS1 generates an
 ECDSAP256SHA256 (algorithm 13) KSK and ZSK. After enabling, the DS records for
-the parent are logged. Add the DS at the parent once this provider is serving
-the zone's delegation. octoDNS's `dnssec_keys(zone)` method returns the keys
+the parent are logged. Add the DS at the parent only once NS1's nameservers
+are the only ones in the zone's delegation, since every nameserver there has to
+serve the signed zone. octoDNS's `dnssec_keys(zone)` method returns the keys
 and their DS records at any time.
 
 Requirements and behavior:
