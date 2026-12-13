@@ -149,6 +149,8 @@ Requirements and behavior:
   KSK whose DS belongs at the parent, so that key is reported as `active` and
   any other KSK, for example one pre-published for a rollover, as `published`.
   Only the `active` key's DS is logged for publishing. ZSKs have no `state`.
+  Without delegation information that names one of the keys, no key has a
+  `state` and every KSK's DS is logged.
   NS1 doesn't roll keys on its own, ask NS1 support for a rollover.
 - NS1's DS record is passed along, and octoDNS checks it against the one it
   computes from the key.
@@ -158,7 +160,8 @@ Requirements and behavior:
 - Multi-signer setups aren't supported. NS1 lists keys imported through its
   external keys API alongside its own and doesn't mark them, so they'd be
   reported as NS1's keys. An imported KSK isn't in NS1's delegation
-  information, so it would show as `published` and its DS wouldn't be logged.
+  information, so it would show as `published` and its DS wouldn't be logged,
+  unless there's no delegation information.
 
 > [!WARNING]
 > NS1 doesn't check the parent before it stops signing. Remove the DS record

@@ -1938,13 +1938,16 @@ class Ns1Provider(BaseProvider):
         if not isinstance(entry, (list, tuple)) or len(entry) != 4:
             return None
         flags, protocol, algorithm, public_key = entry
+        # whitespace isn't part of the base64, drop it so the same key always
+        # compares equal
+        public_key = ''.join(str(public_key or '').split())
         if not public_key:
             return None
         return {
             'flags': int(flags),
             'protocol': int(protocol),
             'algorithm': int(algorithm),
-            'public_key': str(public_key),
+            'public_key': public_key,
         }
 
     def _dnssec_keys(self, zone):
@@ -1956,8 +1959,11 @@ class Ns1Provider(BaseProvider):
                 raise
             return []
 
-        if ns1_zone.get('dnssec') is not True:
-            # Not signed, the DNSSEC endpoint would return an error
+        if ns1_zone.get('dnssec') is not True or self._dnssec_unmanageable(
+            ns1_zone
+        ):
+            # Not signed, the DNSSEC endpoint would return an error, or a zone
+            # NS1 doesn't sign, which _dnssec_state reports as not signing
             return []
 
         try:
@@ -2016,8 +2022,9 @@ class Ns1Provider(BaseProvider):
         # keys whose DS belongs at the parent. Those are active, and any other
         # SEP key, e.g. one pre-published for a rollover, is only published.
         # ZSKs are left without a state, there's nothing that says which sign.
-        # Without delegation information nothing's known.
-        if delegation_keys:
+        # Without delegation information that names one of the keys nothing's
+        # known.
+        if any(key['dnskey'] in delegation_keys for key in keys):
             for key in keys:
                 dnskey = key['dnskey']
                 if not dnskey['flags'] & self.DNSKEY_FLAG_SEP:

@@ -3647,8 +3647,14 @@ class TestNs1ProviderDnssec(TestCase):
     def test_keys_no_signing(self, zones_retrieve_mock, zones_dnssec_mock):
         provider = self.provider()
 
-        # unsigned zones don't hit the DNSSEC endpoint
-        for ns1_zone in ({'dnssec': False}, {}):
+        # unsigned zones, and zones NS1 doesn't sign whatever their flag says,
+        # don't hit the DNSSEC endpoint
+        for ns1_zone in (
+            {'dnssec': False},
+            {},
+            {'dnssec': True, 'link': 'other.tests'},
+            {'dnssec': True, 'secondary': {'enabled': True}},
+        ):
             zones_retrieve_mock.return_value = ns1_zone
             self.assertEqual([], provider._dnssec_keys(self.zone))
         zones_dnssec_mock.assert_not_called()
@@ -3771,10 +3777,23 @@ class TestNs1ProviderDnssec(TestCase):
         for key in keys:
             self.assertNotIn('ds', key)
 
-        # the delegation names a key NS1 doesn't list, the KSK isn't it
+        # the delegation names a key NS1 doesn't list, that's as good as no
+        # delegation information
         payload = self.payload()
         payload['delegation']['dnskey'] = [['257', '3', '13', 'AAAA']]
-        self.assertEqual(['published', None], states(payload))
+        self.assertEqual([None, None], states(payload))
+
+        # whitespace in the base64 doesn't stop the keys matching
+        payload = self.payload()
+        key = self.KSK_KEY
+        payload['delegation']['dnskey'] = [
+            ['257', '3', '13', f'{key[:20]} {key[20:40]}\n{key[40:]}']
+        ]
+        zones_dnssec_mock.return_value = payload
+        keys = provider._dnssec_keys(self.zone)
+        self.assertEqual('active', keys[0]['state'])
+        self.assertEqual(self.KSK_KEY, keys[0]['dnskey']['public_key'])
+        self.assertEqual(55267, keys[0]['ds'][0]['key_tag'])
 
         # no delegation information, or no usable delegation keys, no states
         for delegation in (None, {}, {'dnskey': [['257', '3', '13', '']]}):
