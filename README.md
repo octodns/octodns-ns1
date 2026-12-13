@@ -117,6 +117,44 @@ See https://github.com/octodns/octodns/blob/master/docs/dynamic_records.md#healt
         http_version: HTTP/1.1
 ```
 
+#### DNSSEC
+
+The provider can turn DNSSEC signing on and off with octoDNS's zone-level
+`dnssec` configuration. This depends on DNSSEC support in octoDNS core that
+hasn't been released yet.
+
+```yaml
+zones:
+  example.com.:
+    sources:
+      - config
+    targets:
+      - ns1
+    dnssec:
+      enabled: true
+```
+
+Enabling sets the zone's `dnssec` flag through the API. NS1 generates an
+ECDSAP256SHA256 (algorithm 13) KSK and ZSK. After enabling, the DS records for
+the parent are logged. Add the DS at the parent once this provider is serving
+the zone's delegation. octoDNS's `dnssec_keys(zone)` method returns the keys
+and their DS records at any time.
+
+Requirements and behavior:
+
+- Your account must have DNSSEC enabled by NS1 support. Without it, enabling
+  fails with an error from the NS1 API.
+- NS1's API doesn't report a key's state, so keys have no `state`. NS1 doesn't
+  roll keys on its own, ask NS1 support for a rollover.
+- NS1's DS record is passed along, and octoDNS checks it against the one it
+  computes from the key.
+- Multi-signer setups aren't supported.
+
+> [!WARNING]
+> NS1 doesn't check the parent before it stops signing. Remove the DS record
+> at the parent and wait for its TTL to expire before you disable DNSSEC.
+> While the DS is still there, the zone fails validation.
+
 ### Development
 
 See the [/script/](/script/) directory for some tools to help with the development process. They generally follow the [Script to rule them all](https://github.com/github/scripts-to-rule-them-all) pattern. Most useful is `./script/bootstrap` which will create a venv and install both the runtime and development related requirements. It will also hook up a pre-commit hook that covers most of what's run by CI.

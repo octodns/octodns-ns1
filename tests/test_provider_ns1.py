@@ -3,18 +3,22 @@
 #
 
 from collections import defaultdict
-from unittest import TestCase
-from unittest.mock import call, patch
+from unittest import TestCase, skipIf
+from unittest.mock import MagicMock, call, patch
 
 from ns1.rest.errors import AuthException, RateLimitException, ResourceException
 from requests import Response
 
-from octodns.provider import SupportsException
+from octodns.provider import ProviderException, SupportsException
+from octodns.provider.base import BaseProvider
 from octodns.provider.plan import Plan
 from octodns.record import Record, Update
 from octodns.zone import Zone
 
 from octodns_ns1 import Ns1Client, Ns1Exception, Ns1Provider
+
+# octoDNS core's DNSSEC support, unreleased at the time of writing
+CORE_SUPPORTS_DNSSEC = hasattr(BaseProvider, '_dnssec_state')
 
 
 class TestNs1Provider(TestCase):
@@ -3389,3 +3393,427 @@ class TestNs1Client(TestCase):
 
         self.assertEqual(data, provider._client.zones_list())
         self.assertEqual(['first.com.', 'other.net.'], provider.list_zones())
+
+
+class TestNs1ClientDnssec(TestCase):
+    def test_zones_update(self):
+        client = Ns1Client('dummy-key')
+        client._zones = MagicMock()
+        client._zones.update.return_value = {'dnssec': True}
+        client._zones_cache['unit.tests'] = {'dnssec': False}
+
+        self.assertEqual(
+            {'dnssec': True}, client.zones_update('unit.tests', dnssec=True)
+        )
+        client._zones.update.assert_called_once_with('unit.tests', dnssec=True)
+        # the stale zone was evicted
+        self.assertNotIn('unit.tests', client._zones_cache)
+
+        # not cached is fine too
+        client.zones_update('other.tests', dnssec=False)
+
+    def test_zones_dnssec(self):
+        client = Ns1Client('dummy-key')
+        client._zones = MagicMock()
+        client._zones._make_request.return_value = {'keys': {}}
+        client._zones._make_request.__name__ = '_make_request'
+
+        self.assertEqual({'keys': {}}, client.zones_dnssec('unit.tests'))
+        client._zones._make_request.assert_called_once_with(
+            'GET', 'zones/unit.tests/dnssec'
+        )
+
+
+class TestNs1ProviderDnssec(TestCase):
+    zone = Zone('unit.tests.', [])
+    # A consistent pair for unit.tests., both generated offline, the DS was
+    # computed with octoDNS core's DnskeyValue and cross-checked with
+    # dnspython
+    KSK_KEY = (
+        'Aj1rjLkhdHllbIbxNAFsmboX1e+DnQcs2jA7KJZMxJYbeR4kuEpvmPSOYIaaNvBkQ36xCl'
+        'OvDAVB/8irzBO0PQ=='
+    )
+    ZSK_KEY = (
+        'D/WnGPWqGEG3T49t35DZw9gjzzTpsUUbu5gvlF4HQri1oX3ShV9hWBURkzY923JWQMP12R'
+        'EWyQP1hCZ/5PJqew=='
+    )
+    KSK_DS = [
+        '55267',
+        '13',
+        '2',
+        'e201d54025658d60e075a8e68109eb068744a37706903bb45385759477bd4a4c',
+    ]
+    NOT_ENABLED = ResourceException(
+        'server error: DNSSEC is not enabled on the zone'
+    )
+    NOT_FOUND = ResourceException('server error: zone not found')
+
+    def payload(self):
+        return {
+            'keys': {
+                'dnskey': [
+                    ['257', '3', '13', self.KSK_KEY],
+                    ['256', '3', '13', self.ZSK_KEY],
+                ],
+                'ttl': 3600,
+            },
+            'delegation': {
+                'dnskey': [['257', '3', '13', self.KSK_KEY]],
+                'ds': [list(self.KSK_DS)],
+                'ttl': 3666,
+            },
+            'zone': 'unit.tests.',
+        }
+
+    def provider(self):
+        return Ns1Provider('test', 'api-key')
+
+    def ksk(self, **kwargs):
+        return {
+            'flags': 257,
+            'protocol': 3,
+            'algorithm': 13,
+            'public_key': self.KSK_KEY,
+            **kwargs,
+        }
+
+    @patch('octodns_ns1.Ns1Client.zones_retrieve')
+    def test_state(self, zones_retrieve_mock):
+        provider = self.provider()
+        self.assertTrue(provider.SUPPORTS_DNSSEC)
+
+        zones_retrieve_mock.return_value = {'dnssec': True}
+        self.assertEqual(
+            {'signing': True, 'provider_state': 'dnssec=true'},
+            provider._dnssec_state(self.zone),
+        )
+        zones_retrieve_mock.assert_called_once_with('unit.tests')
+
+        zones_retrieve_mock.return_value = {'dnssec': False}
+        self.assertEqual(
+            {'signing': False, 'provider_state': 'dnssec=false'},
+            provider._dnssec_state(self.zone),
+        )
+
+        # absent, e.g. linked zones, or not a bool
+        for ns1_zone in ({}, {'dnssec': None}, {'dnssec': 'yes'}):
+            zones_retrieve_mock.return_value = ns1_zone
+            self.assertEqual(
+                {'signing': None, 'provider_state': 'dnssec=unknown'},
+                provider._dnssec_state(self.zone),
+            )
+
+        zones_retrieve_mock.side_effect = self.NOT_FOUND
+        self.assertEqual({'signing': False}, provider._dnssec_state(self.zone))
+
+        zones_retrieve_mock.side_effect = ResourceException('boom')
+        with self.assertRaises(ResourceException) as ctx:
+            provider._dnssec_state(self.zone)
+        self.assertEqual('boom', ctx.exception.message)
+
+    @patch('octodns_ns1.Ns1Client.zones_dnssec')
+    @patch('octodns_ns1.Ns1Client.zones_retrieve')
+    def test_keys(self, zones_retrieve_mock, zones_dnssec_mock):
+        provider = self.provider()
+        zones_retrieve_mock.return_value = {'dnssec': True}
+        zones_dnssec_mock.return_value = self.payload()
+
+        self.assertEqual(
+            [
+                {
+                    'dnskey': self.ksk(),
+                    'ds': [
+                        {
+                            'key_tag': 55267,
+                            'algorithm': 13,
+                            'digest_type': 2,
+                            'digest': self.KSK_DS[3],
+                        }
+                    ],
+                },
+                {'dnskey': self.ksk(flags=256, public_key=self.ZSK_KEY)},
+            ],
+            provider._dnssec_keys(self.zone),
+        )
+        zones_dnssec_mock.assert_called_once_with('unit.tests')
+
+        # ints instead of strings, tuples instead of lists
+        payload = self.payload()
+        payload['keys']['dnskey'] = [(257, 3, 13, self.KSK_KEY)]
+        payload['delegation'] = {
+            'dnskey': [(257, 3, 13, self.KSK_KEY)],
+            'ds': [(55267, 13, 2, self.KSK_DS[3])],
+        }
+        zones_dnssec_mock.return_value = payload
+        keys = provider._dnssec_keys(self.zone)
+        self.assertEqual(1, len(keys))
+        self.assertEqual(self.ksk(), keys[0]['dnskey'])
+        self.assertEqual(55267, keys[0]['ds'][0]['key_tag'])
+
+    @patch('octodns_ns1.Ns1Client.zones_dnssec')
+    @patch('octodns_ns1.Ns1Client.zones_retrieve')
+    def test_keys_no_signing(self, zones_retrieve_mock, zones_dnssec_mock):
+        provider = self.provider()
+
+        # unsigned zones don't hit the DNSSEC endpoint
+        for ns1_zone in ({'dnssec': False}, {}):
+            zones_retrieve_mock.return_value = ns1_zone
+            self.assertEqual([], provider._dnssec_keys(self.zone))
+        zones_dnssec_mock.assert_not_called()
+
+        # zone doesn't exist
+        zones_retrieve_mock.side_effect = self.NOT_FOUND
+        self.assertEqual([], provider._dnssec_keys(self.zone))
+        zones_dnssec_mock.assert_not_called()
+
+        zones_retrieve_mock.side_effect = ResourceException('boom')
+        with self.assertRaises(ResourceException):
+            provider._dnssec_keys(self.zone)
+
+        # races, signing was turned off or the zone deleted in between
+        zones_retrieve_mock.side_effect = None
+        zones_retrieve_mock.return_value = {'dnssec': True}
+        for error in (self.NOT_ENABLED, self.NOT_FOUND):
+            zones_dnssec_mock.side_effect = error
+            self.assertEqual([], provider._dnssec_keys(self.zone))
+
+        zones_dnssec_mock.side_effect = ResourceException('boom')
+        with self.assertRaises(ResourceException) as ctx:
+            provider._dnssec_keys(self.zone)
+        self.assertEqual('boom', ctx.exception.message)
+
+    @patch('octodns_ns1.Ns1Client.zones_dnssec')
+    @patch('octodns_ns1.Ns1Client.zones_retrieve')
+    def test_keys_not_generated(self, zones_retrieve_mock, zones_dnssec_mock):
+        provider = self.provider()
+        zones_retrieve_mock.return_value = {'dnssec': True}
+
+        # right after enabling the keys may not exist yet
+        for payload in (
+            {},
+            {'keys': None},
+            {'keys': {}},
+            {'keys': {'dnskey': None}},
+            {'keys': {'dnskey': []}, 'delegation': None},
+            {'keys': {'dnskey': []}, 'delegation': {'dnskey': [], 'ds': []}},
+        ):
+            zones_dnssec_mock.return_value = payload
+            self.assertEqual([], provider._dnssec_keys(self.zone))
+
+        # empty public keys and malformed entries are skipped
+        zones_dnssec_mock.return_value = {
+            'keys': {
+                'dnskey': [
+                    ['257', '3', '13', ''],
+                    ['257', '3', '13'],
+                    'nope',
+                    None,
+                    ['257', '3', '13', self.KSK_KEY],
+                ]
+            }
+        }
+        self.assertEqual(
+            [{'dnskey': self.ksk()}], provider._dnssec_keys(self.zone)
+        )
+
+    @patch('octodns_ns1.Ns1Client.zones_dnssec')
+    @patch('octodns_ns1.Ns1Client.zones_retrieve')
+    def test_keys_ds(self, zones_retrieve_mock, zones_dnssec_mock):
+        provider = self.provider()
+        zones_retrieve_mock.return_value = {'dnssec': True}
+
+        # several delegation keys, it's not clear which the DS is for
+        payload = self.payload()
+        payload['delegation']['dnskey'].append(['256', '3', '13', self.ZSK_KEY])
+        zones_dnssec_mock.return_value = payload
+        for key in provider._dnssec_keys(self.zone):
+            self.assertNotIn('ds', key)
+
+        # the delegation key isn't one of the keys
+        payload = self.payload()
+        payload['delegation']['dnskey'] = [['257', '3', '13', 'AAAA']]
+        zones_dnssec_mock.return_value = payload
+        for key in provider._dnssec_keys(self.zone):
+            self.assertNotIn('ds', key)
+
+        # no DS, or only malformed ones
+        for ds in (None, [], [['55267', '13', '2'], 'nope']):
+            payload = self.payload()
+            payload['delegation']['ds'] = ds
+            zones_dnssec_mock.return_value = payload
+            for key in provider._dnssec_keys(self.zone):
+                self.assertNotIn('ds', key)
+
+        # a malformed DS is skipped, the good one is kept
+        payload = self.payload()
+        payload['delegation']['ds'] = [['55267', '13', '2'], self.KSK_DS]
+        zones_dnssec_mock.return_value = payload
+        keys = provider._dnssec_keys(self.zone)
+        self.assertEqual(1, len(keys[0]['ds']))
+        self.assertNotIn('ds', keys[1])
+
+    def plan(self, desired, meta, changes=None):
+        plan = Plan(None, desired, changes or [], True)
+        plan.meta = meta
+        return plan
+
+    @patch('octodns_ns1.Ns1Client.zones_update')
+    @patch('octodns_ns1.Ns1Client.zones_create')
+    @patch('octodns_ns1.Ns1Client.zones_retrieve')
+    def test_apply(self, zones_retrieve_mock, zones_create_mock, update_mock):
+        provider = self.provider()
+        desired = Zone('unit.tests.', [])
+        zones_retrieve_mock.return_value = {'dnssec': False}
+        manager = MagicMock()
+        manager.attach_mock(zones_create_mock, 'create')
+        manager.attach_mock(update_mock, 'update')
+
+        def apply(meta, **kwargs):
+            zones_create_mock.reset_mock()
+            update_mock.reset_mock()
+            with patch.object(
+                Ns1Provider, '_dnssec_log_ds', create=True
+            ) as log_ds_mock:
+                provider._apply(self.plan(desired, meta, **kwargs))
+            return log_ds_mock
+
+        # nothing DNSSEC related
+        for meta in (None, {}, {'other': {}}, {'dnssec': {}}):
+            log_ds_mock = apply(meta)
+            update_mock.assert_not_called()
+            log_ds_mock.assert_not_called()
+
+        # a plan without a meta attribute, as before octoDNS 1.11
+        plan = self.plan(desired, None)
+        del plan.meta
+        provider._apply(plan)
+        update_mock.assert_not_called()
+
+        # enable, there are no record changes
+        log_ds_mock = apply({'dnssec': {'operations': ['enable']}})
+        zones_create_mock.assert_not_called()
+        update_mock.assert_called_once_with('unit.tests', dnssec=True)
+        log_ds_mock.assert_called_once_with(desired)
+
+        # stop signing
+        with self.assertLogs('Ns1Provider[test]', 'WARNING') as logs:
+            log_ds_mock = apply({'dnssec': {'operations': ['stop_signing']}})
+        update_mock.assert_called_once_with('unit.tests', dnssec=False)
+        log_ds_mock.assert_not_called()
+        self.assertTrue(
+            any('stops signing immediately' in line for line in logs.output)
+        )
+
+        # unknown
+        with self.assertRaises(Ns1Exception) as ctx:
+            apply({'dnssec': {'operations': ['rotate']}})
+        self.assertEqual(
+            'unit.tests.: unsupported DNSSEC operation rotate',
+            str(ctx.exception),
+        )
+        update_mock.assert_not_called()
+
+        # a new zone is created before it's signed
+        zones_retrieve_mock.side_effect = self.NOT_FOUND
+        zones_create_mock.return_value = {}
+        manager.reset_mock()
+        with patch.object(Ns1Provider, '_dnssec_log_ds', create=True):
+            provider._apply(
+                self.plan(desired, {'dnssec': {'operations': ['enable']}})
+            )
+        self.assertEqual(
+            [call.create('unit.tests'), call.update('unit.tests', dnssec=True)],
+            manager.mock_calls,
+        )
+
+    # TODO(dnssec): remove this skip once octodns core with DNSSEC support is released
+    @skipIf(not CORE_SUPPORTS_DNSSEC, 'octoDNS core without DNSSEC support')
+    @patch('octodns_ns1.Ns1Client.zones_dnssec')
+    @patch('octodns_ns1.Ns1Client.zones_retrieve')
+    def test_core_dnssec_keys(self, zones_retrieve_mock, zones_dnssec_mock):
+        provider = self.provider()
+        zones_retrieve_mock.return_value = {'dnssec': True}
+        zones_dnssec_mock.return_value = self.payload()
+
+        ksk, zsk = provider.dnssec_keys(self.zone)
+        self.assertEqual('ksk', ksk['role'])
+        self.assertEqual(55267, ksk['key_tag'])
+        self.assertEqual(13, ksk['algorithm'])
+        self.assertIsNone(ksk['state'])
+        self.assertEqual(
+            ['55267 13 2 ' + self.KSK_DS[3]],
+            [ds.to_rdata_text() for ds in ksk['ds']],
+        )
+        self.assertEqual('zsk', zsk['role'])
+        self.assertEqual(6650, zsk['key_tag'])
+        self.assertEqual([], zsk['ds'])
+
+        # NS1's DS is for a different key
+        payload = self.payload()
+        payload['delegation']['ds'][0][3] = 'a' * 64
+        zones_dnssec_mock.return_value = payload
+        with self.assertRaises(ProviderException) as ctx:
+            provider.dnssec_keys(self.zone)
+        self.assertIn("doesn't match its dnskey", str(ctx.exception))
+
+        # every state we produce is accepted
+        for ns1_zone in ({'dnssec': True}, {'dnssec': False}, {}):
+            zones_retrieve_mock.return_value = ns1_zone
+            provider._dnssec_normalize_state(
+                self.zone, provider._dnssec_state(self.zone)
+            )
+        zones_retrieve_mock.side_effect = self.NOT_FOUND
+        provider._dnssec_normalize_state(
+            self.zone, provider._dnssec_state(self.zone)
+        )
+
+    # TODO(dnssec): remove this skip once octodns core with DNSSEC support is released
+    @skipIf(not CORE_SUPPORTS_DNSSEC, 'octoDNS core without DNSSEC support')
+    @patch('octodns_ns1.Ns1Client.zones_dnssec')
+    @patch('octodns_ns1.Ns1Client.zones_retrieve')
+    @patch('octodns_ns1.Ns1Client.zones_update')
+    def test_core_log_ds(
+        self, update_mock, zones_retrieve_mock, zones_dnssec_mock
+    ):
+        provider = self.provider()
+        desired = Zone('unit.tests.', [], dnssec={'enabled': True})
+        zones_retrieve_mock.return_value = {'dnssec': True}
+        zones_dnssec_mock.return_value = self.payload()
+
+        with self.assertLogs('Ns1Provider[test]', 'INFO') as logs:
+            provider._apply(
+                self.plan(desired, {'dnssec': {'operations': ['enable']}})
+            )
+        update_mock.assert_called_once_with('unit.tests', dnssec=True)
+        self.assertTrue(
+            any('55267 13 2 ' + self.KSK_DS[3] in l for l in logs.output),
+            logs.output,
+        )
+
+    # TODO(dnssec): remove this skip once octodns core with DNSSEC support is released
+    @skipIf(not CORE_SUPPORTS_DNSSEC, 'octoDNS core without DNSSEC support')
+    @patch('octodns_ns1.Ns1Provider.populate')
+    @patch('octodns_ns1.Ns1Client.zones_retrieve')
+    def test_core_plan(self, zones_retrieve_mock, populate_mock):
+        provider = self.provider()
+
+        def desired(enabled):
+            return Zone('unit.tests.', [], dnssec={'enabled': enabled})
+
+        def operations(enabled, ns1_zone, exists=True):
+            populate_mock.return_value = exists
+            if ns1_zone is None:
+                zones_retrieve_mock.side_effect = self.NOT_FOUND
+            else:
+                zones_retrieve_mock.side_effect = None
+                zones_retrieve_mock.return_value = ns1_zone
+            plan = provider.plan(desired(enabled))
+            if plan is None:
+                return None
+            return plan.meta['dnssec']['operations']
+
+        self.assertEqual(['enable'], operations(True, {'dnssec': False}))
+        self.assertIsNone(operations(True, {'dnssec': True}))
+        self.assertEqual(['stop_signing'], operations(False, {'dnssec': True}))
+        self.assertIsNone(operations(False, {'dnssec': False}))
+        self.assertEqual(['enable'], operations(True, None, exists=False))
