@@ -26,6 +26,12 @@ def _ensure_endswith_dot(string):
     return string if string.endswith('.') else f'{string}.'
 
 
+# The messages of NS1 errors for a zone that doesn't exist and, from the zone's
+# DNSSEC endpoint, for a zone that isn't signed
+_ZONE_NOT_FOUND_MESSAGE = 'server error: zone not found'
+_DNSSEC_NOT_ENABLED_MESSAGE = 'server error: DNSSEC is not enabled on the zone'
+
+
 class Ns1Exception(ProviderException):
     pass
 
@@ -273,14 +279,18 @@ class Ns1Client(object):
         # ns1-python has no method for the DNSSEC endpoint, make the request
         # with its generic one
         return self._try(
-            self._zones._make_request, 'GET', f'zones/{name}/dnssec'
+            self._zones._make_request,
+            'GET',
+            f'zones/{name}/dnssec',
+            # the provider handles these, they're not worth an error
+            _expected=(_DNSSEC_NOT_ENABLED_MESSAGE, _ZONE_NOT_FOUND_MESSAGE),
         )
 
     def zones_list(self):
         # TODO: explore caching all of these if they have sufficient details
         return self._try(self._zones.list)
 
-    def _try(self, method, *args, **kwargs):
+    def _try(self, method, *args, _expected=(), **kwargs):
         tries = self.retry_count
         while True:  # We'll raise to break after our tries expire
             try:
@@ -298,7 +308,9 @@ class Ns1Client(object):
                 sleep(period)
                 tries -= 1
             except ResourceException as e:
-                if e.response is None or e.response.status_code != 404:
+                if e.message not in _expected and (
+                    e.response is None or e.response.status_code != 404
+                ):
                     self.log.exception(
                         "_try: method=%s, args=%s, response=%s, body=%s",
                         method.__name__,
@@ -338,12 +350,8 @@ class Ns1Provider(BaseProvider):
         )
     )
 
-    ZONE_NOT_FOUND_MESSAGE = 'server error: zone not found'
-    # The message of the error the zone's DNSSEC endpoint returns for a zone
-    # that isn't signed
-    DNSSEC_NOT_ENABLED_MESSAGE = (
-        'server error: DNSSEC is not enabled on the zone'
-    )
+    ZONE_NOT_FOUND_MESSAGE = _ZONE_NOT_FOUND_MESSAGE
+    DNSSEC_NOT_ENABLED_MESSAGE = _DNSSEC_NOT_ENABLED_MESSAGE
     # Spelled out, the constants in octoDNS core's BaseProvider don't exist in
     # releases without DNSSEC support
     DNSSEC_OPERATION_ENABLE = 'enable'

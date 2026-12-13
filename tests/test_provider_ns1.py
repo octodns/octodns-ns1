@@ -3423,6 +3423,24 @@ class TestNs1ClientDnssec(TestCase):
             'GET', 'zones/unit.tests/dnssec'
         )
 
+        # the errors the provider handles aren't logged, others are
+        response = Response()
+        response.status_code = 400
+        for body, logged in (
+            ('{"message": "DNSSEC is not enabled on the zone"}', False),
+            ('{"message": "zone not found"}', False),
+            ('{"message": "boom"}', True),
+        ):
+            with self.subTest(body=body):
+                error = ResourceException(
+                    'server error', response=response, body=body
+                )
+                client._zones._make_request.side_effect = error
+                with patch.object(client.log, 'exception') as log_mock:
+                    with self.assertRaises(ResourceException):
+                        client.zones_dnssec('unit.tests')
+                self.assertEqual(logged, log_mock.called)
+
 
 class TestNs1ProviderDnssec(TestCase):
     zone = Zone('unit.tests.', [])
@@ -3777,7 +3795,11 @@ class TestNs1ProviderDnssec(TestCase):
     ):
         provider = self.provider()
         desired = Zone('unit.tests.', [], dnssec={'enabled': True})
-        zones_retrieve_mock.return_value = {'dnssec': True}
+        # the zone is only signed once it's been updated, so the DS is only
+        # logged if that happens first
+        zones_retrieve_mock.side_effect = lambda name: {
+            'dnssec': update_mock.called
+        }
         zones_dnssec_mock.return_value = self.payload()
 
         with self.assertLogs('Ns1Provider[test]', 'INFO') as logs:
