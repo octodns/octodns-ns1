@@ -356,6 +356,8 @@ class Ns1Provider(BaseProvider):
     # releases without DNSSEC support
     DNSSEC_OPERATION_ENABLE = 'enable'
     DNSSEC_OPERATION_STOP_SIGNING = 'stop_signing'
+    # The Secure Entry Point flag, set on a KSK
+    DNSKEY_FLAG_SEP = 0x0001
     SHARED_NOTIFYLIST_NAME = 'octoDNS NS1 Notify List'
 
     @property
@@ -1052,6 +1054,27 @@ class Ns1Provider(BaseProvider):
                             msg = f'unsupported continent code {geo} in {record.fqdn}'
                             # no workable fallbacks so straight error
                             raise SupportsException(f'{self.id}: {msg}')
+
+        # Zone.dnssec only exists in octoDNS core with DNSSEC support
+        dnssec = getattr(desired, 'dnssec', None) or {}
+        if dnssec.get('enabled') is True:
+            try:
+                ns1_zone = self._client.zones_retrieve(desired.name[:-1])
+            except ResourceException as e:
+                if e.message != self.ZONE_NOT_FOUND_MESSAGE:
+                    raise
+                # a new zone, it'll be created as a primary zone
+                ns1_zone = {}
+            reason = self._dnssec_unmanageable(ns1_zone)
+            if reason:
+                self.supports_warn_or_except(
+                    f'DNSSEC not supported for {desired.decoded_name}, '
+                    f'{reason}',
+                    'ignoring dnssec config',
+                )
+                # desired is this target's own copy, clearing it doesn't
+                # affect the source zone or other targets
+                desired.dnssec = {}
 
         return super()._process_desired_zone(desired)
 
@@ -1876,16 +1899,37 @@ class Ns1Provider(BaseProvider):
                 raise
             return {'signing': False}
 
-        # The flag may be absent, e.g. for linked zones, that's unknown. NS1
-        # doesn't check the parent for a DS, so parent_ds_seen is left out,
-        # and it can always stop signing.
         dnssec = ns1_zone.get('dnssec')
+        reason = self._dnssec_unmanageable(ns1_zone)
+        if reason:
+            # NS1 never signs it, see _dnssec_unmanageable
+            return {
+                'signing': False,
+                'provider_state': f'dnssec={dnssec}, {reason}',
+            }
+
+        # The flag being absent on a zone that could be signed is unknown,
+        # core retries the configured operation. NS1 doesn't check the parent
+        # for a DS, so parent_ds_seen is left out, and it can always stop
+        # signing.
         signing = dnssec if isinstance(dnssec, bool) else None
         provider_state = 'unknown' if signing is None else str(signing).lower()
         return {
             'signing': signing,
             'provider_state': f'dnssec={provider_state}',
         }
+
+    def _dnssec_unmanageable(self, ns1_zone):
+        # Zones NS1 never signs through the API, returns why or None. A linked
+        # zone can't be configured at all, its target zone is changed instead.
+        # NS1 serves a secondary zone's signatures, if any, from its primary,
+        # it doesn't sign it itself.
+        link = ns1_zone.get('link')
+        if link:
+            return f'linked to {link}'
+        if (ns1_zone.get('secondary') or {}).get('enabled'):
+            return 'secondary zone'
+        return None
 
     def _dnssec_keys_normalize(self, entry):
         # [flags, protocol, algorithm, public_key], elements may be strings or
@@ -1927,10 +1971,11 @@ class Ns1Provider(BaseProvider):
                 raise
             return []
 
-        # NS1's API doesn't report a key's role or state, core infers the role
-        # from the flags and NS1 doesn't roll keys on its own so there's no
-        # state to report. Known gap: in a multi-signer setup NS1 may include
-        # externally imported keys here, multi-signer isn't supported.
+        # NS1's API doesn't report a key's role, core infers it from the
+        # flags. Known limitation: keys imported through NS1's external keys
+        # API (multi-signer) are part of the zone's DNSKEY set and the
+        # response doesn't mark them, so they'd be reported here as if they
+        # were NS1's own. Multi-signer isn't supported.
         keys = []
         for entry in (resp.get('keys') or {}).get('dnskey') or []:
             dnskey = self._dnssec_keys_normalize(entry)
@@ -1966,6 +2011,20 @@ class Ns1Provider(BaseProvider):
             for key in keys:
                 if key['dnskey'] == delegation_keys[0]:
                     key['ds'] = delegation_ds
+
+        # NS1 doesn't report key states, but its delegation block names the
+        # keys whose DS belongs at the parent. Those are active, and any other
+        # SEP key, e.g. one pre-published for a rollover, is only published.
+        # ZSKs are left without a state, there's nothing that says which sign.
+        # Without delegation information nothing's known.
+        if delegation_keys:
+            for key in keys:
+                dnskey = key['dnskey']
+                if not dnskey['flags'] & self.DNSKEY_FLAG_SEP:
+                    continue
+                key['state'] = (
+                    'active' if dnskey in delegation_keys else 'published'
+                )
 
         return keys
 

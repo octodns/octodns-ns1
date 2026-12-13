@@ -145,11 +145,20 @@ Requirements and behavior:
 
 - Your account must have DNSSEC enabled by NS1 support. Without it, enabling
   fails with an error from the NS1 API.
-- NS1's API doesn't report a key's state, so keys have no `state`. NS1 doesn't
-  roll keys on its own, ask NS1 support for a rollover.
+- NS1's API doesn't report key states. Its delegation information names the
+  KSK whose DS belongs at the parent, so that key is reported as `active` and
+  any other KSK, for example one pre-published for a rollover, as `published`.
+  Only the `active` key's DS is logged for publishing. ZSKs have no `state`.
+  NS1 doesn't roll keys on its own, ask NS1 support for a rollover.
 - NS1's DS record is passed along, and octoDNS checks it against the one it
   computes from the key.
-- Multi-signer setups aren't supported.
+- Linked and secondary zones aren't signed by NS1, and `enabled: true` is
+  refused for them. A linked zone can't be configured, change its target zone
+  instead. A secondary zone serves its primary's signatures, if any.
+- Multi-signer setups aren't supported. NS1 lists keys imported through its
+  external keys API alongside its own and doesn't mark them, so they'd be
+  reported as NS1's keys. An imported KSK isn't in NS1's delegation
+  information, so it would show as `published` and its DS wouldn't be logged.
 
 > [!WARNING]
 > NS1 doesn't check the parent before it stops signing. Remove the DS record

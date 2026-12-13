@@ -3513,8 +3513,29 @@ class TestNs1ProviderDnssec(TestCase):
             provider._dnssec_state(self.zone),
         )
 
-        # absent, e.g. linked zones, or not a bool
-        for ns1_zone in ({}, {'dnssec': None}, {'dnssec': 'yes'}):
+        # zones NS1 never signs aren't signing, whatever the flag says
+        for ns1_zone, provider_state in (
+            ({'link': 'other.tests'}, 'dnssec=None, linked to other.tests'),
+            (
+                {'dnssec': True, 'secondary': {'enabled': True}},
+                'dnssec=True, secondary zone',
+            ),
+        ):
+            zones_retrieve_mock.return_value = ns1_zone
+            self.assertEqual(
+                {'signing': False, 'provider_state': provider_state},
+                provider._dnssec_state(self.zone),
+            )
+
+        # absent or not a bool on a zone that could be signed, a disabled
+        # secondary or an empty link don't make it unmanageable
+        for ns1_zone in (
+            {},
+            {'dnssec': None},
+            {'dnssec': 'yes'},
+            {'link': None, 'secondary': {'enabled': False}},
+            {'secondary': None},
+        ):
             zones_retrieve_mock.return_value = ns1_zone
             self.assertEqual(
                 {'signing': None, 'provider_state': 'dnssec=unknown'},
@@ -3528,6 +3549,58 @@ class TestNs1ProviderDnssec(TestCase):
         with self.assertRaises(ResourceException) as ctx:
             provider._dnssec_state(self.zone)
         self.assertEqual('boom', ctx.exception.message)
+
+    @patch('octodns_ns1.Ns1Client.zones_retrieve')
+    def test_process_desired_zone(self, zones_retrieve_mock):
+        provider = self.provider()
+
+        def process(dnssec, ns1_zone, strict=False):
+            provider.strict_supports = strict
+            if isinstance(ns1_zone, Exception):
+                zones_retrieve_mock.side_effect = ns1_zone
+            else:
+                zones_retrieve_mock.side_effect = None
+                zones_retrieve_mock.return_value = ns1_zone
+            desired = Zone('unit.tests.', [])
+            # set directly so this runs on core without DNSSEC support too
+            desired.dnssec = dnssec
+            return provider._process_desired_zone(desired).dnssec
+
+        # nothing to check unless enabling
+        zones_retrieve_mock.reset_mock()
+        self.assertEqual({}, process({}, {'link': 'other.tests'}))
+        self.assertEqual(
+            {'enabled': False}, process({'enabled': False}, {'link': 'x'})
+        )
+        zones_retrieve_mock.assert_not_called()
+
+        # zones that can be signed, including ones that don't exist yet
+        for ns1_zone in ({'dnssec': False}, {}, self.NOT_FOUND):
+            self.assertEqual(
+                {'enabled': True}, process({'enabled': True}, ns1_zone)
+            )
+
+        # linked and secondary zones are refused, the config is cleared when
+        # not strict
+        for ns1_zone, reason in (
+            ({'link': 'other.tests'}, 'linked to other.tests'),
+            ({'secondary': {'enabled': True}}, 'secondary zone'),
+        ):
+            with self.assertLogs('Ns1Provider[test]', 'WARNING') as logs:
+                self.assertEqual({}, process({'enabled': True}, ns1_zone))
+            self.assertIn(reason, logs.output[0])
+            with self.assertRaises(SupportsException) as ctx:
+                process({'enabled': True}, ns1_zone, strict=True)
+            self.assertIn(
+                f'DNSSEC not supported for unit.tests., {reason}',
+                str(ctx.exception),
+            )
+
+        zones_retrieve_mock.side_effect = ResourceException('boom')
+        desired = Zone('unit.tests.', [])
+        desired.dnssec = {'enabled': True}
+        with self.assertRaises(ResourceException):
+            provider._process_desired_zone(desired)
 
     @patch('octodns_ns1.Ns1Client.zones_dnssec')
     @patch('octodns_ns1.Ns1Client.zones_retrieve')
@@ -3548,6 +3621,7 @@ class TestNs1ProviderDnssec(TestCase):
                             'digest': self.KSK_DS[3],
                         }
                     ],
+                    'state': 'active',
                 },
                 {'dnskey': self.ksk(flags=256, public_key=self.ZSK_KEY)},
             ],
@@ -3670,6 +3744,44 @@ class TestNs1ProviderDnssec(TestCase):
         self.assertEqual(1, len(keys[0]['ds']))
         self.assertNotIn('ds', keys[1])
 
+    @patch('octodns_ns1.Ns1Client.zones_dnssec')
+    @patch('octodns_ns1.Ns1Client.zones_retrieve')
+    def test_keys_state(self, zones_retrieve_mock, zones_dnssec_mock):
+        provider = self.provider()
+        zones_retrieve_mock.return_value = {'dnssec': True}
+
+        def states(payload):
+            zones_dnssec_mock.return_value = payload
+            return [
+                key.get('state') for key in provider._dnssec_keys(self.zone)
+            ]
+
+        # a second SEP key that's not in the delegation, e.g. pre-published
+        # for a rollover, is only published, the ZSK has no state
+        payload = self.payload()
+        payload['keys']['dnskey'].append(['257', '3', '13', self.ZSK_KEY])
+        self.assertEqual(['active', None, 'published'], states(payload))
+
+        # both SEP keys in the delegation are active, no DS is attached since
+        # it's not clear which key it's for
+        payload['delegation']['dnskey'].append(['257', '3', '13', self.ZSK_KEY])
+        zones_dnssec_mock.return_value = payload
+        keys = provider._dnssec_keys(self.zone)
+        self.assertEqual(['active', None, 'active'], states(payload))
+        for key in keys:
+            self.assertNotIn('ds', key)
+
+        # the delegation names a key NS1 doesn't list, the KSK isn't it
+        payload = self.payload()
+        payload['delegation']['dnskey'] = [['257', '3', '13', 'AAAA']]
+        self.assertEqual(['published', None], states(payload))
+
+        # no delegation information, or no usable delegation keys, no states
+        for delegation in (None, {}, {'dnskey': [['257', '3', '13', '']]}):
+            payload = self.payload()
+            payload['delegation'] = delegation
+            self.assertEqual([None, None], states(payload))
+
     def plan(self, desired, meta, changes=None):
         plan = Plan(None, desired, changes or [], True)
         plan.meta = meta
@@ -3757,14 +3869,33 @@ class TestNs1ProviderDnssec(TestCase):
         self.assertEqual('ksk', ksk['role'])
         self.assertEqual(55267, ksk['key_tag'])
         self.assertEqual(13, ksk['algorithm'])
-        self.assertIsNone(ksk['state'])
+        self.assertEqual('active', ksk['state'])
         self.assertEqual(
             ['55267 13 2 ' + self.KSK_DS[3]],
             [ds.to_rdata_text() for ds in ksk['ds']],
         )
         self.assertEqual('zsk', zsk['role'])
         self.assertEqual(6650, zsk['key_tag'])
+        self.assertIsNone(zsk['state'])
         self.assertEqual([], zsk['ds'])
+
+        # a pre-published SEP key is reported as published and its DS isn't
+        # logged for publishing, only the delegated key's is
+        payload = self.payload()
+        payload['keys']['dnskey'].append(['257', '3', '13', self.ZSK_KEY])
+        zones_dnssec_mock.return_value = payload
+        keys = provider.dnssec_keys(self.zone)
+        self.assertEqual(
+            [('ksk', 'active'), ('ksk', 'published'), ('zsk', None)],
+            sorted(
+                ((k['role'], k['state']) for k in keys),
+                key=lambda rs: (rs[0], rs[1] or ''),
+            ),
+        )
+        with self.assertLogs('Ns1Provider[test]', 'INFO') as logs:
+            logged = provider._dnssec_log_ds(self.zone)
+        self.assertEqual([55267], [ds.key_tag for ds in logged], logs.output)
+        zones_dnssec_mock.return_value = self.payload()
 
         # NS1's DS is for a different key
         payload = self.payload()
@@ -3839,3 +3970,12 @@ class TestNs1ProviderDnssec(TestCase):
         self.assertEqual(['stop_signing'], operations(False, {'dnssec': True}))
         self.assertIsNone(operations(False, {'dnssec': False}))
         self.assertEqual(['enable'], operations(True, None, exists=False))
+
+        # a linked zone isn't signed and enabling it is refused
+        linked = {'link': 'other.tests'}
+        self.assertIsNone(operations(False, linked))
+        provider.strict_supports = False
+        self.assertIsNone(operations(True, linked))
+        provider.strict_supports = True
+        with self.assertRaises(SupportsException):
+            operations(True, linked)
