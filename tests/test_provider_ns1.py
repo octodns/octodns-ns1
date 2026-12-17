@@ -3804,6 +3804,18 @@ class TestNs1ProviderDnssec(TestCase):
     def plan(self, desired, meta, changes=None):
         plan = Plan(None, desired, changes or [], True)
         plan.meta = meta
+        if not CORE_SUPPORTS_DNSSEC:
+            # TODO(dnssec): remove once octodns core with DNSSEC support is
+            # released. Plan.dnssec_meta doesn't exist there, stand in for it
+            # with the same rule so apply is tested on that core too.
+            dnssec = meta.get('dnssec') if isinstance(meta, dict) else None
+            plan.dnssec_meta = (
+                {'dnssec': dnssec}
+                if isinstance(desired.dnssec.get('enabled'), bool)
+                and isinstance(dnssec, dict)
+                and dnssec.get('operations')
+                else None
+            )
         return plan
 
     @patch('octodns_ns1.Ns1Client.zones_update')
@@ -3812,6 +3824,8 @@ class TestNs1ProviderDnssec(TestCase):
     def test_apply(self, zones_retrieve_mock, zones_create_mock, update_mock):
         provider = self.provider()
         desired = Zone('unit.tests.', [])
+        # set directly so this runs on core without DNSSEC support too
+        desired.dnssec = {'enabled': True}
         zones_retrieve_mock.return_value = {'dnssec': False}
         manager = MagicMock()
         manager.attach_mock(zones_create_mock, 'create')
@@ -3832,11 +3846,13 @@ class TestNs1ProviderDnssec(TestCase):
             update_mock.assert_not_called()
             log_ds_mock.assert_not_called()
 
-        # a plan without a meta attribute, as before octoDNS 1.11
-        plan = self.plan(desired, None)
-        del plan.meta
-        provider._apply(plan)
+        # operations in the meta are ignored when the desired zone has no
+        # DNSSEC config, they're not core's
+        desired.dnssec = {}
+        log_ds_mock = apply({'dnssec': {'operations': ['enable']}})
         update_mock.assert_not_called()
+        log_ds_mock.assert_not_called()
+        desired.dnssec = {'enabled': True}
 
         # enable, there are no record changes
         log_ds_mock = apply({'dnssec': {'operations': ['enable']}})

@@ -2062,11 +2062,13 @@ class Ns1Provider(BaseProvider):
             class_name = change.__class__.__name__
             getattr(self, f'_apply_{class_name}')(ns1_zone, change)
 
-        # Plan.meta only exists from octoDNS 1.11
-        meta = getattr(plan, 'meta', None) or {}
-        operations = meta.get('dnssec', {}).get('operations', [])
-        for operation in operations:
-            self._apply_dnssec_operation(desired, domain_name, operation)
+        # Plan.dnssec_meta only exists in octoDNS core with DNSSEC support,
+        # the only core that plans DNSSEC operations. It's None unless the
+        # desired zone configures dnssec.enabled and operations are planned.
+        dnssec_meta = getattr(plan, 'dnssec_meta', None)
+        if dnssec_meta:
+            for operation in dnssec_meta['dnssec']['operations']:
+                self._apply_dnssec_operation(desired, domain_name, operation)
 
     def _apply_dnssec_operation(self, desired, domain_name, operation):
         if operation == self.DNSSEC_OPERATION_ENABLE:
