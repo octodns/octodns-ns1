@@ -26,6 +26,12 @@ def _ensure_endswith_dot(string):
     return string if string.endswith('.') else f'{string}.'
 
 
+# The messages of NS1 errors for a zone that doesn't exist and, from the zone's
+# DNSSEC endpoint, for a zone that isn't signed
+_ZONE_NOT_FOUND_MESSAGE = 'server error: zone not found'
+_DNSSEC_NOT_ENABLED_MESSAGE = 'server error: DNSSEC is not enabled on the zone'
+
+
 class Ns1Exception(ProviderException):
     pass
 
@@ -263,11 +269,28 @@ class Ns1Client(object):
             self._zones_cache[name] = self._try(self._zones.retrieve, name)
         return self._zones_cache[name]
 
+    def zones_update(self, name, **params):
+        ret = self._try(self._zones.update, name, **params)
+        # the cached zone doesn't have the update
+        self._zones_cache.pop(name, None)
+        return ret
+
+    def zones_dnssec(self, name):
+        # ns1-python has no method for the DNSSEC endpoint, make the request
+        # with its generic one
+        return self._try(
+            self._zones._make_request,
+            'GET',
+            f'zones/{name}/dnssec',
+            # the provider handles these, they're not worth an error
+            _expected=(_DNSSEC_NOT_ENABLED_MESSAGE, _ZONE_NOT_FOUND_MESSAGE),
+        )
+
     def zones_list(self):
         # TODO: explore caching all of these if they have sufficient details
         return self._try(self._zones.list)
 
-    def _try(self, method, *args, **kwargs):
+    def _try(self, method, *args, _expected=(), **kwargs):
         tries = self.retry_count
         while True:  # We'll raise to break after our tries expire
             try:
@@ -285,7 +308,9 @@ class Ns1Client(object):
                 sleep(period)
                 tries -= 1
             except ResourceException as e:
-                if e.response is None or e.response.status_code != 404:
+                if e.message not in _expected and (
+                    e.response is None or e.response.status_code != 404
+                ):
                     self.log.exception(
                         "_try: method=%s, args=%s, response=%s, body=%s",
                         method.__name__,
@@ -298,6 +323,7 @@ class Ns1Client(object):
 
 class Ns1Provider(BaseProvider):
     SUPPORTS_GEO = True
+    SUPPORTS_DNSSEC = True
     SUPPORTS_DYNAMIC = True
     SUPPORTS_POOL_VALUE_STATUS = True
     SUPPORTS_DYNAMIC_SUBNETS = True
@@ -324,7 +350,14 @@ class Ns1Provider(BaseProvider):
         )
     )
 
-    ZONE_NOT_FOUND_MESSAGE = 'server error: zone not found'
+    ZONE_NOT_FOUND_MESSAGE = _ZONE_NOT_FOUND_MESSAGE
+    DNSSEC_NOT_ENABLED_MESSAGE = _DNSSEC_NOT_ENABLED_MESSAGE
+    # The values of octoDNS core's DnssecOperation, a str enum that doesn't
+    # exist in releases without DNSSEC support, so they're spelled out
+    DNSSEC_OPERATION_ENABLE = 'enable'
+    DNSSEC_OPERATION_STOP_SIGNING = 'stop_signing'
+    # The Secure Entry Point flag, set on a KSK
+    DNSKEY_FLAG_SEP = 0x0001
     SHARED_NOTIFYLIST_NAME = 'octoDNS NS1 Notify List'
 
     @property
@@ -1021,6 +1054,27 @@ class Ns1Provider(BaseProvider):
                             msg = f'unsupported continent code {geo} in {record.fqdn}'
                             # no workable fallbacks so straight error
                             raise SupportsException(f'{self.id}: {msg}')
+
+        # Zone.dnssec only exists in octoDNS core with DNSSEC support
+        dnssec = getattr(desired, 'dnssec', None) or {}
+        if dnssec.get('enabled') is True:
+            try:
+                ns1_zone = self._client.zones_retrieve(desired.name[:-1])
+            except ResourceException as e:
+                if e.message != self.ZONE_NOT_FOUND_MESSAGE:
+                    raise
+                # a new zone, it'll be created as a primary zone
+                ns1_zone = {}
+            reason = self._dnssec_unmanageable(ns1_zone)
+            if reason:
+                self.supports_warn_or_except(
+                    f'DNSSEC not supported for {desired.decoded_name}, '
+                    f'{reason}',
+                    'ignoring dnssec config',
+                )
+                # desired is this target's own copy, clearing it doesn't
+                # affect the source zone or other targets
+                desired.dnssec = {}
 
         return super()._process_desired_zone(desired)
 
@@ -1837,6 +1891,150 @@ class Ns1Provider(BaseProvider):
 
         return False
 
+    def _dnssec_state(self, zone):
+        try:
+            ns1_zone = self._client.zones_retrieve(zone.name[:-1])
+        except ResourceException as e:
+            if e.message != self.ZONE_NOT_FOUND_MESSAGE:
+                raise
+            return {'signing': False}
+
+        dnssec = ns1_zone.get('dnssec')
+        reason = self._dnssec_unmanageable(ns1_zone)
+        if reason:
+            # NS1 never signs it, see _dnssec_unmanageable
+            return {
+                'signing': False,
+                'provider_state': f'dnssec={dnssec}, {reason}',
+            }
+
+        # The flag being absent on a zone that could be signed is unknown,
+        # core retries the configured operation. NS1 doesn't check the parent
+        # for a DS, so parent_ds_seen is left out, and it can always stop
+        # signing.
+        signing = dnssec if isinstance(dnssec, bool) else None
+        provider_state = 'unknown' if signing is None else str(signing).lower()
+        return {
+            'signing': signing,
+            'provider_state': f'dnssec={provider_state}',
+        }
+
+    def _dnssec_unmanageable(self, ns1_zone):
+        # Zones NS1 never signs through the API, returns why or None. A linked
+        # zone can't be configured at all, its target zone is changed instead.
+        # NS1 serves a secondary zone's signatures, if any, from its primary,
+        # it doesn't sign it itself.
+        link = ns1_zone.get('link')
+        if link:
+            return f'linked to {link}'
+        if (ns1_zone.get('secondary') or {}).get('enabled'):
+            return 'secondary zone'
+        return None
+
+    def _dnssec_keys_normalize(self, entry):
+        # [flags, protocol, algorithm, public_key], elements may be strings or
+        # ints. Returns None for a key that's not usable, e.g. not generated
+        # yet.
+        if not isinstance(entry, (list, tuple)) or len(entry) != 4:
+            return None
+        flags, protocol, algorithm, public_key = entry
+        # whitespace isn't part of the base64, drop it so the same key always
+        # compares equal
+        public_key = ''.join(str(public_key or '').split())
+        if not public_key:
+            return None
+        return {
+            'flags': int(flags),
+            'protocol': int(protocol),
+            'algorithm': int(algorithm),
+            'public_key': public_key,
+        }
+
+    def _dnssec_keys(self, zone):
+        name = zone.name[:-1]
+        try:
+            ns1_zone = self._client.zones_retrieve(name)
+        except ResourceException as e:
+            if e.message != self.ZONE_NOT_FOUND_MESSAGE:
+                raise
+            return []
+
+        if ns1_zone.get('dnssec') is not True or self._dnssec_unmanageable(
+            ns1_zone
+        ):
+            # Not signed, the DNSSEC endpoint would return an error, or a zone
+            # NS1 doesn't sign, which _dnssec_state reports as not signing
+            return []
+
+        try:
+            resp = self._client.zones_dnssec(name)
+        except ResourceException as e:
+            # The zone was unsigned or removed since we retrieved it
+            if e.message not in (
+                self.DNSSEC_NOT_ENABLED_MESSAGE,
+                self.ZONE_NOT_FOUND_MESSAGE,
+            ):
+                raise
+            return []
+
+        # NS1's API doesn't report a key's role, core infers it from the
+        # flags. Known limitation: keys imported through NS1's external keys
+        # API (multi-signer) are part of the zone's DNSKEY set and the
+        # response doesn't mark them, so they'd be reported here as if they
+        # were NS1's own. Multi-signer isn't supported.
+        keys = []
+        for entry in (resp.get('keys') or {}).get('dnskey') or []:
+            dnskey = self._dnssec_keys_normalize(entry)
+            if dnskey:
+                keys.append({'dnskey': dnskey})
+
+        # NS1 also reports the DS for the key it wants published at the
+        # parent. When it's unambiguous which key that is, pass the DS along,
+        # core checks it against the one it computes from the key.
+        delegation = resp.get('delegation') or {}
+        delegation_keys = [
+            k
+            for k in (
+                self._dnssec_keys_normalize(e)
+                for e in delegation.get('dnskey') or []
+            )
+            if k
+        ]
+        delegation_ds = []
+        for entry in delegation.get('ds') or []:
+            if not isinstance(entry, (list, tuple)) or len(entry) != 4:
+                continue
+            key_tag, algorithm, digest_type, digest = entry
+            delegation_ds.append(
+                {
+                    'key_tag': int(key_tag),
+                    'algorithm': int(algorithm),
+                    'digest_type': int(digest_type),
+                    'digest': str(digest),
+                }
+            )
+        if len(delegation_keys) == 1 and delegation_ds:
+            for key in keys:
+                if key['dnskey'] == delegation_keys[0]:
+                    key['ds'] = delegation_ds
+
+        # NS1 doesn't report key states, but its delegation block names the
+        # keys whose DS belongs at the parent. Those are active, and any other
+        # SEP key, e.g. one pre-published for a rollover, is only published.
+        # ZSKs are left without a state, there's nothing that says which sign.
+        # Without delegation information that names one of the keys nothing's
+        # known.
+        if any(key['dnskey'] in delegation_keys for key in keys):
+            for key in keys:
+                dnskey = key['dnskey']
+                if not dnskey['flags'] & self.DNSKEY_FLAG_SEP:
+                    continue
+                key['state'] = (
+                    'active' if dnskey in delegation_keys else 'published'
+                )
+
+        return keys
+
     def _apply(self, plan):
         desired = plan.desired
         changes = plan.changes
@@ -1863,3 +2061,32 @@ class Ns1Provider(BaseProvider):
         for change in changes:
             class_name = change.__class__.__name__
             getattr(self, f'_apply_{class_name}')(ns1_zone, change)
+
+        # Plan.dnssec_meta only exists in octoDNS core with DNSSEC support,
+        # the only core that plans DNSSEC operations. It's None unless the
+        # desired zone configures dnssec.enabled and operations are planned.
+        dnssec_meta = getattr(plan, 'dnssec_meta', None)
+        if dnssec_meta:
+            for operation in dnssec_meta['dnssec']['operations']:
+                self._apply_dnssec_operation(desired, domain_name, operation)
+
+    def _apply_dnssec_operation(self, desired, domain_name, operation):
+        if operation == self.DNSSEC_OPERATION_ENABLE:
+            self.log.info(
+                '_apply_dnssec_operation: enabling DNSSEC for %s',
+                desired.decoded_name,
+            )
+            self._client.zones_update(domain_name, dnssec=True)
+            self._dnssec_log_ds(desired)
+        elif operation == self.DNSSEC_OPERATION_STOP_SIGNING:
+            self.log.warning(
+                '_apply_dnssec_operation: stopping DNSSEC signing for %s, NS1 '
+                'stops signing immediately and a DS record still at the '
+                'parent makes the zone fail validation',
+                desired.decoded_name,
+            )
+            self._client.zones_update(domain_name, dnssec=False)
+        else:
+            raise Ns1Exception(
+                f'{desired.decoded_name}: unsupported DNSSEC operation {operation}'
+            )

@@ -117,6 +117,57 @@ See https://github.com/octodns/octodns/blob/master/docs/dynamic_records.md#healt
         http_version: HTTP/1.1
 ```
 
+#### DNSSEC
+
+The provider can turn DNSSEC signing on and off with octoDNS's zone-level
+`dnssec` configuration. This depends on DNSSEC support in octoDNS core that
+hasn't been released yet.
+
+```yaml
+zones:
+  example.com.:
+    sources:
+      - config
+    targets:
+      - ns1
+    dnssec:
+      enabled: true
+```
+
+Enabling sets the zone's `dnssec` flag through the API. NS1 generates an
+ECDSAP256SHA256 (algorithm 13) KSK and ZSK. After enabling, the DS records for
+the parent are logged. Add the DS at the parent only once NS1's nameservers
+are the only ones in the zone's delegation, since every nameserver there has to
+serve the signed zone. octoDNS's `dnssec_keys(zone)` method returns the keys
+and their DS records at any time.
+
+Requirements and behavior:
+
+- Your account must have DNSSEC enabled by NS1 support. Without it, enabling
+  fails with an error from the NS1 API.
+- NS1's API doesn't report key states. Its delegation information names the
+  KSK whose DS belongs at the parent, so that key is reported as `active` and
+  any other KSK, for example one pre-published for a rollover, as `published`.
+  Only the `active` key's DS is logged for publishing. ZSKs have no `state`.
+  Without delegation information that names one of the keys, no key has a
+  `state` and every KSK's DS is logged.
+  NS1 doesn't roll keys on its own, ask NS1 support for a rollover.
+- NS1's DS record is passed along, and octoDNS checks it against the one it
+  computes from the key.
+- Linked and secondary zones aren't signed by NS1, and `enabled: true` is
+  refused for them. A linked zone can't be configured, change its target zone
+  instead. A secondary zone serves its primary's signatures, if any.
+- Multi-signer setups aren't supported. NS1 lists keys imported through its
+  external keys API alongside its own and doesn't mark them, so they'd be
+  reported as NS1's keys. An imported KSK isn't in NS1's delegation
+  information, so it would show as `published` and its DS wouldn't be logged,
+  unless there's no delegation information.
+
+> [!WARNING]
+> NS1 doesn't check the parent before it stops signing. Remove the DS record
+> at the parent and wait for its TTL to expire before you disable DNSSEC.
+> While the DS is still there, the zone fails validation.
+
 ### Development
 
 See the [/script/](/script/) directory for some tools to help with the development process. They generally follow the [Script to rule them all](https://github.com/github/scripts-to-rule-them-all) pattern. Most useful is `./script/bootstrap` which will create a venv and install both the runtime and development related requirements. It will also hook up a pre-commit hook that covers most of what's run by CI.
