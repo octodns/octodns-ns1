@@ -352,8 +352,8 @@ class Ns1Provider(BaseProvider):
 
     ZONE_NOT_FOUND_MESSAGE = _ZONE_NOT_FOUND_MESSAGE
     DNSSEC_NOT_ENABLED_MESSAGE = _DNSSEC_NOT_ENABLED_MESSAGE
-    # Spelled out, the constants in octoDNS core's BaseProvider don't exist in
-    # releases without DNSSEC support
+    # The values of octoDNS core's DnssecOperation, a str enum that doesn't
+    # exist in releases without DNSSEC support, so they're spelled out
     DNSSEC_OPERATION_ENABLE = 'enable'
     DNSSEC_OPERATION_STOP_SIGNING = 'stop_signing'
     # The Secure Entry Point flag, set on a KSK
