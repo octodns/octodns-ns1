@@ -121,7 +121,8 @@ See https://github.com/octodns/octodns/blob/master/docs/dynamic_records.md#healt
 
 The provider can turn DNSSEC signing on and off with octoDNS's zone-level
 `dnssec` configuration. This depends on DNSSEC support in octoDNS core that
-hasn't been released yet.
+hasn't been released yet. With released octoDNS, which has no DNSSEC support,
+the provider works as before and offers no DNSSEC.
 
 ```yaml
 zones:
@@ -135,11 +136,10 @@ zones:
 ```
 
 Enabling sets the zone's `dnssec` flag through the API. NS1 generates an
-ECDSAP256SHA256 (algorithm 13) KSK and ZSK. After enabling, the DS records for
-the parent are logged. Add the DS at the parent only once NS1's nameservers
-are the only ones in the zone's delegation, since every nameserver there has to
-serve the signed zone. octoDNS's `dnssec_keys(zone)` method returns the keys
-and their DS records at any time.
+ECDSAP256SHA256 (algorithm 13) KSK and ZSK. Once the zone is signing, run
+`octodns-dnssec --output-format records` to get the DS records for the parent.
+Add the DS at the parent only once NS1's nameservers are the only ones in the
+zone's delegation, since every nameserver there has to serve the signed zone.
 
 Requirements and behavior:
 
@@ -148,9 +148,9 @@ Requirements and behavior:
 - NS1's API doesn't report key states. Its delegation information names the
   KSK whose DS belongs at the parent, so that key is reported as `active` and
   any other KSK, for example one pre-published for a rollover, as `published`.
-  Only the `active` key's DS is logged for publishing. ZSKs have no `state`.
+  Only the `active` key's DS is offered for publishing. ZSKs have no `state`.
   Without delegation information that names one of the keys, no key has a
-  `state` and every KSK's DS is logged.
+  `state` and every KSK's DS is offered.
   NS1 doesn't roll keys on its own, ask NS1 support for a rollover.
 - NS1's DS record is passed along, and octoDNS checks it against the one it
   computes from the key.
@@ -160,7 +160,7 @@ Requirements and behavior:
 - Multi-signer setups aren't supported. NS1 lists keys imported through its
   external keys API alongside its own and doesn't mark them, so they'd be
   reported as NS1's keys. An imported KSK isn't in NS1's delegation
-  information, so it would show as `published` and its DS wouldn't be logged,
+  information, so it would show as `published` and its DS wouldn't be offered,
   unless there's no delegation information.
 
 > [!WARNING]

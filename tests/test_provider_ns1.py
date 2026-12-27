@@ -3834,37 +3834,29 @@ class TestNs1ProviderDnssec(TestCase):
         def apply(meta, **kwargs):
             zones_create_mock.reset_mock()
             update_mock.reset_mock()
-            with patch.object(
-                Ns1Provider, '_dnssec_log_ds', create=True
-            ) as log_ds_mock:
-                provider._apply(self.plan(desired, meta, **kwargs))
-            return log_ds_mock
+            provider._apply(self.plan(desired, meta, **kwargs))
 
         # nothing DNSSEC related
         for meta in (None, {}, {'other': {}}, {'dnssec': {}}):
-            log_ds_mock = apply(meta)
+            apply(meta)
             update_mock.assert_not_called()
-            log_ds_mock.assert_not_called()
 
         # operations in the meta are ignored when the desired zone has no
         # DNSSEC config, they're not core's
         desired.dnssec = {}
-        log_ds_mock = apply({'dnssec': {'operations': ['enable']}})
+        apply({'dnssec': {'operations': ['enable']}})
         update_mock.assert_not_called()
-        log_ds_mock.assert_not_called()
         desired.dnssec = {'enabled': True}
 
         # enable, there are no record changes
-        log_ds_mock = apply({'dnssec': {'operations': ['enable']}})
+        apply({'dnssec': {'operations': ['enable']}})
         zones_create_mock.assert_not_called()
         update_mock.assert_called_once_with('unit.tests', dnssec=True)
-        log_ds_mock.assert_called_once_with(desired)
 
         # stop signing
         with self.assertLogs('Ns1Provider[test]', 'WARNING') as logs:
-            log_ds_mock = apply({'dnssec': {'operations': ['stop_signing']}})
+            apply({'dnssec': {'operations': ['stop_signing']}})
         update_mock.assert_called_once_with('unit.tests', dnssec=False)
-        log_ds_mock.assert_not_called()
         self.assertTrue(
             any('stops signing immediately' in line for line in logs.output)
         )
@@ -3882,10 +3874,9 @@ class TestNs1ProviderDnssec(TestCase):
         zones_retrieve_mock.side_effect = self.NOT_FOUND
         zones_create_mock.return_value = {}
         manager.reset_mock()
-        with patch.object(Ns1Provider, '_dnssec_log_ds', create=True):
-            provider._apply(
-                self.plan(desired, {'dnssec': {'operations': ['enable']}})
-            )
+        provider._apply(
+            self.plan(desired, {'dnssec': {'operations': ['enable']}})
+        )
         self.assertEqual(
             [call.create('unit.tests'), call.update('unit.tests', dnssec=True)],
             manager.mock_calls,
@@ -3914,8 +3905,8 @@ class TestNs1ProviderDnssec(TestCase):
         self.assertIsNone(zsk['state'])
         self.assertEqual([], zsk['ds'])
 
-        # a pre-published SEP key is reported as published and its DS isn't
-        # logged for publishing, only the delegated key's is
+        # a pre-published SEP key is reported as published, only the
+        # delegated key is active
         payload = self.payload()
         payload['keys']['dnskey'].append(['257', '3', '13', self.ZSK_KEY])
         zones_dnssec_mock.return_value = payload
@@ -3927,9 +3918,6 @@ class TestNs1ProviderDnssec(TestCase):
                 key=lambda rs: (rs[0], rs[1] or ''),
             ),
         )
-        with self.assertLogs('Ns1Provider[test]', 'INFO') as logs:
-            logged = provider._dnssec_log_ds(self.zone)
-        self.assertEqual([55267], [ds.key_tag for ds in logged], logs.output)
         zones_dnssec_mock.return_value = self.payload()
 
         # NS1's DS is for a different key
@@ -3956,25 +3944,26 @@ class TestNs1ProviderDnssec(TestCase):
     @patch('octodns_ns1.Ns1Client.zones_dnssec')
     @patch('octodns_ns1.Ns1Client.zones_retrieve')
     @patch('octodns_ns1.Ns1Client.zones_update')
-    def test_core_log_ds(
+    def test_core_apply_enable(
         self, update_mock, zones_retrieve_mock, zones_dnssec_mock
     ):
+        # core's apply runs the enable and points at octodns-dnssec for the
+        # DS records, the provider doesn't log or look up any itself
         provider = self.provider()
         desired = Zone('unit.tests.', [], dnssec={'enabled': True})
-        # the zone is only signed once it's been updated, so the DS is only
-        # logged if that happens first
-        zones_retrieve_mock.side_effect = lambda name: {
-            'dnssec': update_mock.called
-        }
-        zones_dnssec_mock.return_value = self.payload()
+        zones_retrieve_mock.return_value = {'dnssec': False}
 
         with self.assertLogs('Ns1Provider[test]', 'INFO') as logs:
-            provider._apply(
+            provider.apply(
                 self.plan(desired, {'dnssec': {'operations': ['enable']}})
             )
         update_mock.assert_called_once_with('unit.tests', dnssec=True)
+        zones_dnssec_mock.assert_not_called()
         self.assertTrue(
-            any('55267 13 2 ' + self.KSK_DS[3] in l for l in logs.output),
+            any(
+                'octodns-dnssec --output-format records' in l
+                for l in logs.output
+            ),
             logs.output,
         )
 

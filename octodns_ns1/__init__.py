@@ -2076,8 +2076,8 @@ class Ns1Provider(BaseProvider):
                 '_apply_dnssec_operation: enabling DNSSEC for %s',
                 desired.decoded_name,
             )
+            # core's apply points at octodns-dnssec for the DS records
             self._client.zones_update(domain_name, dnssec=True)
-            self._dnssec_log_ds(desired)
         elif operation == self.DNSSEC_OPERATION_STOP_SIGNING:
             self.log.warning(
                 '_apply_dnssec_operation: stopping DNSSEC signing for %s, NS1 '
