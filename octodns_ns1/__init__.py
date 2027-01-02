@@ -21,6 +21,12 @@ from octodns.record.geo_data import geo_data
 # TODO: remove __VERSION__ with the next major version release
 __version__ = __VERSION__ = '1.0.2'
 
+# Record.managed_by and the record argument to supports_warn_or_except
+# both arrived after octoDNS 1.23.0. This flag and the helpers that use
+# it can be removed once octodns>1.23.0 is this provider's minimum
+# required version.
+_HAS_MANAGED_BY = hasattr(Record, 'managed_by')
+
 
 def _ensure_endswith_dot(string):
     return string if string.endswith('.') else f'{string}.'
@@ -526,6 +532,9 @@ class Ns1Provider(BaseProvider):
         )
         self.default_healthcheck_http_version = default_healthcheck_http_version
 
+    def _manages(self, record):
+        return record.managed_by(self.id) if _HAS_MANAGED_BY else True
+
     def _sanitize_disabled_in_filter_config(self, filter_cfg):
         # remove disabled=False from filters
         for filter in filter_cfg:
@@ -1004,7 +1013,8 @@ class Ns1Provider(BaseProvider):
 
     def _process_desired_zone(self, desired):
         for record in desired.records:
-            if getattr(record, 'dynamic', False):
+            # these checks have no fallback, so unmanaged records skip them
+            if getattr(record, 'dynamic', False) and self._manages(record):
                 protocol = record.healthcheck_protocol
                 if protocol not in ('HTTP', 'HTTPS', 'ICMP', 'TCP'):
                     msg = f'healthcheck protocol "{protocol}" not supported'
@@ -1698,6 +1708,9 @@ class Ns1Provider(BaseProvider):
         changed = set([c.record for c in changes])
         extra = []
         for record in desired.records:
+            if not self._manages(record):
+                continue
+
             if not getattr(record, 'dynamic', False):
                 # no need to check non-dynamic simple records
                 continue
